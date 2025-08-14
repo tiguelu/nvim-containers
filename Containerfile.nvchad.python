@@ -1,0 +1,144 @@
+# syntax=docker/dockerfile:1.7
+FROM quay.io/mabadper/neovim/nvchad-core:0.0.1
+
+ARG USER=dev
+ARG CONDA_ENV_DIR=/home/$USER/workspace/.pydev
+
+USER root
+
+ENV CONDA_DIR=/opt/conda
+ENV PATH=${CONDA_DIR}/bin:${PATH}
+RUN curl -fsSL https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh -o /tmp/miniconda.sh \
+ && bash /tmp/miniconda.sh -b -p "${CONDA_DIR}" \
+ && rm -f /tmp/miniconda.sh
+
+USER $USER
+WORKDIR /home/$USER
+
+# Create the Python dev environment with pylint + debugpy to be used in sessions not mounting its own dev
+RUN conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/main \
+ && conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/r \
+ && "${CONDA_DIR}/bin/conda" create -y -p $CONDA_ENV_DIR python=3.13 pylint debugpy ipykernel pip \
+ && "${CONDA_DIR}/bin/conda" clean -afy
+
+# We'll reuse this path in NvChad config
+ENV PYDEV_PYTHON=${CONDA_ENV_DIR}/bin/python
+
+# 1) Configure Neovim Python provider to use the conda env's Python
+RUN mkdir -p ~/.config/nvim/lua/config \ 
+&& printf "%s\n" \
+"-- Use Conda env for Neovim's Python provider" \
+"vim.g.python3_host_prog = os.getenv('PYDEV_PYTHON') or '${PYDEV_PYTHON}'" \
+> ~/.config/nvim/lua/config/python.lua
+
+# 2) nvim-dap + nvim-dap-python + dap-ui, pointing adapter at the pydev interpreter
+#    nvim-dap-python needs debugpy to be importable by that interpreter.
+RUN printf "%s\n" \
+"return {" \
+"  {" \
+"    'mfussenegger/nvim-dap'," \
+"  }," \
+"  {" \
+"    'rcarriga/nvim-dap-ui'," \
+"    dependencies = { 'mfussenegger/nvim-dap' }," \
+"    config = function()" \
+"      local dap, dapui = require('dap'), require('dapui')" \
+"      dapui.setup()" \
+"      dap.listeners.after.event_initialized['dapui_config'] = function() dapui.open() end" \
+"      dap.listeners.before.event_terminated['dapui_config'] = function() dapui.close() end" \
+"      dap.listeners.before.event_exited['dapui_config'] = function() dapui.close() end" \
+"    end," \
+"  }," \
+"  {" \
+"    'mfussenegger/nvim-dap-python'," \
+"    dependencies = { 'mfussenegger/nvim-dap' }," \
+"    config = function()" \
+"      local py = os.getenv('PYDEV_PYTHON') or '${PYDEV_PYTHON}'" \
+"      require('dap-python').setup(py)" \
+"      -- Optional: require('dap-python').test_runner = 'pytest'" \
+"    end," \
+"  }," \
+"}" \
+> ~/.config/nvim/lua/plugins/dap-python.lua
+
+# 3) Linting with nvim-lint using pylint from the pydev environment
+#    Using 'python -m pylint' via the env to ensure correct imports. [2](https://gist.github.com/Norbiox/652befc91ca0f90014aec34eccee27b2)
+RUN printf "%s\n" \
+"return {" \
+"  {" \
+"    'mfussenegger/nvim-lint'," \
+"    config = function()" \
+"      local lint = require('lint')" \
+"      lint.linters_by_ft = { python = { 'pylint' } }" \
+"      -- Run pylint through the env's python so project deps resolve" \
+"      local py = os.getenv('PYDEV_PYTHON') or '${PYDEV_PYTHON}'" \
+"      lint.linters.pylint = lint.linters.pylint or {}" \
+"      lint.linters.pylint.cmd = py" \
+"      lint.linters.pylint.args = { '-m', 'pylint', '-f', 'json', '--score', 'n', '--output-format=json' }" \
+"      -- Trigger lint on save" \
+"      vim.api.nvim_create_autocmd({ 'BufWritePost' }, {" \
+"        callback = function() require('lint').try_lint() end," \
+"      })" \
+"    end," \
+"  }," \
+"}" \
+> ~/.config/nvim/lua/plugins/lint-python.lua
+
+# 4) Making TreeSitter an enforced plugin for Python, lua, json and yaml parsing
+RUN printf "%s\n" \
+"return {" \
+"  {" \
+"    -- Core Treesitter plugin" \
+"    'nvim-treesitter/nvim-treesitter'," \
+"" \
+"    -- Keep parsers in sync when the plugin installs/updates" \
+"    build = ':TSUpdate'," \
+"" \
+"    -- Load early so TS commands/config are available (optional: use event = 'VeryLazy')" \
+"    lazy = false," \
+"" \
+"    -- Your parser list (add more if you want)" \
+"    opts = {" \
+"      ensure_installed = { 'python', 'lua', 'json', 'yaml' }," \
+"      sync_install = true, -- do installs synchronously (great for CI/headless)" \
+"      highlight = { enable = true }," \
+"      indent    = { enable = true }," \
+"    }," \
+"" \
+"    config = function(_, opts)" \
+"      require('nvim-treesitter.configs').setup(opts)" \
+"    end," \
+"  }," \
+"}" \
+> ~/.config/nvim/lua/plugins/treesitter.lua
+
+# 5) Appending Pyright setup to existing LSP configs
+RUN printf "%s\n" \
+"local lspconfig = require('lspconfig')" \
+"local on_attach = require('nvchad.configs.lspconfig').on_attach" \
+"local capabilities = require('nvchad.configs.lspconfig').capabilities" \
+"" \
+"lspconfig.pyright.setup {" \
+"  on_attach = on_attach," \
+"  capabilities = capabilities," \
+"  settings = {" \
+"    python = {" \
+"      pythonPath = os.getenv('PYDEV_PYTHON') or '${PYDEV_PYTHON}'," \
+"      analysis = {" \
+"        autoSearchPaths = true," \
+"        useLibraryCodeForTypes = true," \
+"        diagnosticMode = 'workspace'," \
+"      }," \
+"    }," \
+"  }," \
+"}" \
+>> ~/.config/nvim/lua/configs/lspconfig.lua
+
+
+# 6) Updating lazy packages, Pyright and TreeSitter
+# Mason will install pyright (node-based), requiring node & npm in PATH. 
+# For extra safety do also a synchronous parser update/installation pass
+RUN nvim --headless "+Lazy! sync" +qa \
+ && nvim --headless -c "MasonInstall pyright" -c "qall" \
+ && nvim --headless "+lua require('nvim-treesitter.install').update({ with_sync = true })()" +qa
+
