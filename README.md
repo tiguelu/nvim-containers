@@ -42,6 +42,6 @@ nvpy() {
 	       fulldir=$(dirname "$fullpath")
 	       cmd="nvim /home/dev/workspace/$name"
 	fi
-	podman run --rm -it --userns=keep-id -v $fulldir:/home/dev/workspace uay.io/mabadper/neovim/nvchad-python:latest $cmd
+	podman run --rm -it --userns=keep-id -v $fulldir:/home/dev/workspace quay.io/mabadper/neovim/nvchad-python:latest $cmd
 }
 ```
